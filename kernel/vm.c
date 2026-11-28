@@ -289,10 +289,11 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
+// Given a parent process's page table, map its memory into a
+// child's page table using Copy-on-Write: no physical memory is
+// copied. Both parent and child point to the same physical pages;
+// writable pages lose PTE_W and are marked PTE_COW in both page
+// tables, and each shared page's reference count is incremented.
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
 int
@@ -301,7 +302,6 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for (i = 0; i < sz; i += PGSIZE) {
     if ((pte = walk(old, i, 0)) == 0)
@@ -309,20 +309,62 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if ((*pte & PTE_V) == 0)
       continue; // physical page hasn't been allocated
     pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char *)pa, PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
-      goto err;
+    if (*pte & PTE_W) {
+      // quitar escritura al padre y marcar la pagina como COW.
+      *pte = (*pte & ~PTE_W) | PTE_COW;
     }
+    flags = PTE_FLAGS(*pte);
+    if (mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+    krefinc((void *)pa);
   }
+  // el padre perdio permisos de escritura: invalidar su TLB.
+  sfence_vma();
   return 0;
 
 err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
+}
+
+// Resuelve un fallo de escritura sobre una pagina Copy-on-Write.
+// Si la pagina sigue compartida, reserva una pagina nueva, copia el
+// contenido y la mapea con permiso de escritura, soltando la
+// referencia a la original. Si este proceso es el ultimo dueno,
+// simplemente restaura el permiso de escritura.
+// Retorna 0 si se resolvio, -1 si va no es COW o no hay memoria.
+int
+cowfault(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa;
+  uint flags;
+  char *mem;
+
+  if (va >= MAXVA)
+    return -1;
+  va = PGROUNDDOWN(va);
+  pte = walk(pagetable, va, 0);
+  if (pte == 0)
+    return -1;
+  if ((*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 || (*pte & PTE_COW) == 0)
+    return -1;
+
+  pa = PTE2PA(*pte);
+  flags = (PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW;
+
+  if (krefget((void *)pa) == 1) {
+    // nadie mas comparte la pagina: basta con devolver la escritura.
+    *pte = PA2PTE(pa) | flags;
+  } else {
+    if ((mem = kalloc()) == 0)
+      return -1;
+    memmove(mem, (char *)pa, PGSIZE);
+    *pte = PA2PTE(mem) | flags;
+    kfree((void *)pa); // baja el contador de la pagina original
+  }
+  sfence_vma();
+  return 0;
 }
 
 // mark a PTE invalid for user access.
@@ -360,6 +402,12 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
     }
 
     pte = walk(pagetable, va0, 0);
+    // el kernel escribe sobre una pagina COW: copiarla primero.
+    if (*pte & PTE_COW) {
+      if (cowfault(pagetable, va0) != 0)
+        return -1;
+      pa0 = PTE2PA(*pte);
+    }
     // forbid copyout over read-only user text pages.
     if ((*pte & PTE_W) == 0)
       return -1;

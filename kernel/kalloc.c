@@ -23,10 +23,21 @@ struct {
   struct run *freelist;
 } kmem;
 
+// Copy-on-Write: contador de referencias por pagina fisica.
+// Indica cuantas tablas de paginas (o usos del kernel) apuntan a
+// cada pagina fisica. La pagina solo vuelve a la freelist cuando
+// el contador llega exactamente a 0.
+#define PA2IDX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE)
+struct {
+  struct spinlock lock;
+  int count[(PHYSTOP - KERNBASE) / PGSIZE];
+} kref;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&kref.lock, "kref");
   freerange(end, (void *)PHYSTOP);
 }
 
@@ -35,8 +46,10 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char *)PGROUNDUP((uint64)pa_start);
-  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE)
+  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
+    kref.count[PA2IDX(p)] = 1; // kfree lo bajara a 0 y la liberara
     kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -50,6 +63,17 @@ kfree(void *pa)
 
   if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  // Decrementar el contador; solo liberar si nadie mas usa la pagina.
+  acquire(&kref.lock);
+  if (kref.count[PA2IDX(pa)] <= 0)
+    panic("kfree: refcount");
+  kref.count[PA2IDX(pa)] -= 1;
+  if (kref.count[PA2IDX(pa)] > 0) {
+    release(&kref.lock);
+    return;
+  }
+  release(&kref.lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +100,36 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if (r)
+  if (r) {
+    acquire(&kref.lock);
+    kref.count[PA2IDX(r)] = 1;
+    release(&kref.lock);
     memset((char *)r, 5, PGSIZE); // fill with junk
+  }
   return (void *)r;
+}
+
+// Incrementa el contador de referencias de una pagina fisica
+// (usado por fork al compartir paginas COW).
+void
+krefinc(void *pa)
+{
+  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefinc");
+  acquire(&kref.lock);
+  if (kref.count[PA2IDX(pa)] <= 0)
+    panic("krefinc: free page");
+  kref.count[PA2IDX(pa)] += 1;
+  release(&kref.lock);
+}
+
+// Devuelve el contador de referencias actual de una pagina fisica.
+int
+krefget(void *pa)
+{
+  int c;
+  acquire(&kref.lock);
+  c = kref.count[PA2IDX(pa)];
+  release(&kref.lock);
+  return c;
 }
